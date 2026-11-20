@@ -73,6 +73,12 @@ cat <<EOF > "$PLIST_PATH"
             <key>Minute</key>
             <integer>0</integer>
         </dict>
+        <dict>
+            <key>Hour</key>
+            <integer>22</integer>
+            <key>Minute</key>
+            <integer>30</integer>
+        </dict>
     </array>
     <key>RunAtLoad</key>
     <true/>

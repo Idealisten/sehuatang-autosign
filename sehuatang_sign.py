@@ -11,11 +11,13 @@
 """
 
 import os
+import re
 import sys
 import time
 import json
 import base64
 import shutil
+import socket
 import sqlite3
 import logging
 import argparse
@@ -209,6 +211,80 @@ def get_chrome_user_agent() -> str:
     except Exception:
         pass
     return DEFAULT_UA
+
+
+def get_system_proxy_endpoint():
+    """读取 macOS 系统代理配置，返回 (host, port)；无代理或非 macOS 返回 None"""
+    if sys.platform != "darwin":
+        return None
+    try:
+        out = subprocess.check_output(["scutil", "--proxy"], timeout=5).decode("utf-8", "replace")
+    except Exception:
+        return None
+    if "HTTPEnable : 1" not in out and "HTTPSEnable : 1" not in out:
+        return None
+    host_m = re.search(r"(?:HTTPS|HTTP)Proxy\s*:\s*(\S+)", out)
+    port_m = re.search(r"(?:HTTPS|HTTP)Port\s*:\s*(\d+)", out)
+    if host_m and port_m:
+        try:
+            return host_m.group(1), int(port_m.group(1))
+        except ValueError:
+            return None
+    return None
+
+
+def is_local_proxy_dead() -> bool:
+    """
+    判断系统代理是否指向本机端口、但该端口并没有程序在监听。
+    典型场景：Clash / Surge 等代理软件未启动或正在重启，此时所有请求都会 Connection refused。
+    """
+    endpoint = get_system_proxy_endpoint()
+    if not endpoint:
+        return False
+    host, port = endpoint
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return False
+    try:
+        with socket.create_connection((host, port), timeout=1.5):
+            return False
+    except Exception:
+        return True
+
+
+def is_proxy_like_error(exc: Exception) -> bool:
+    """判断异常是否属于“代理不可用”类错误（可切换直连恢复）"""
+    if isinstance(exc, requests.exceptions.ProxyError):
+        return True
+    text = str(exc).lower()
+    for kw in ("proxy", "tunnel connection failed", "connection refused", "failed to establish a new connection"):
+        if kw in text:
+            return True
+    return False
+
+
+def notify_failure_once_per_day(message: str, subtitle: str = "签到失败"):
+    """定时任务失败时，每天最多推送一次告警，避免同样错误反复轰炸手机"""
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    state = {}
+    for p in [STATE_FILE, USER_STATE_FILE]:
+        if p.exists():
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    state = json.load(f)
+                break
+            except Exception:
+                state = {}
+    if state.get("last_failure_notified_date") == today_str:
+        return
+    notify_user("色花堂自动签到", message, subtitle)
+    state["last_failure_notified_date"] = today_str
+    for p in [STATE_FILE, USER_STATE_FILE]:
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(state, f, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
 
 
 def get_chrome_cookies(profile_name: str = "Default") -> dict:
@@ -406,6 +482,11 @@ class SehuatangSigner:
         self.username = None
         self.formhash = None
 
+        # 预检：若系统代理指向本机端口但代理软件未运行，直接切直连，避免整轮超时
+        if is_local_proxy_dead():
+            logger.warning("检测到系统代理端口未监听（代理软件未启动），本次自动切换为直连模式")
+            self.session.trust_env = False
+
     def check_login(self, max_retries: int = 3) -> tuple[bool, str]:
         """
         检查登录状态并解析用户名
@@ -431,12 +512,12 @@ class SehuatangSigner:
                 else:
                     logger.warning("页面已响应但未找到用户信息，Cookie 可能已过期！")
                     return False, "cookie_expired"
-            except requests.exceptions.ProxyError as e:
-                logger.warning(f"检测到本地代理异常 ({e})，自动切换为直连模式 (trust_env=False)...")
-                self.session.trust_env = False
-                time.sleep(2)
-                continue
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+                if is_proxy_like_error(e):
+                    logger.warning(f"代理连接异常 ({e})，自动切换为直连模式重试...")
+                    self.session.trust_env = False
+                    time.sleep(2)
+                    continue
                 logger.warning(f"连接色花堂超时/网络波动 (尝试 {attempt}/{max_retries}): {e}")
                 if attempt < max_retries:
                     time.sleep(4 * attempt)
@@ -490,12 +571,12 @@ class SehuatangSigner:
                     return True, "今日已签到", "ok"
 
                 return False, "今日未签到", "ok"
-            except requests.exceptions.ProxyError as e:
-                logger.warning(f"获取签到页代理异常 ({e})，切换为直连模式 (trust_env=False)...")
-                self.session.trust_env = False
-                time.sleep(2)
-                continue
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+                if is_proxy_like_error(e):
+                    logger.warning(f"获取签到页遭遇代理异常 ({e})，切换为直连模式...")
+                    self.session.trust_env = False
+                    time.sleep(2)
+                    continue
                 logger.warning(f"获取签到页面超时 (尝试 {attempt}/{max_retries}): {e}")
                 time.sleep(3)
             except Exception as e:
@@ -585,12 +666,12 @@ class SehuatangSigner:
                     logger.warning("获取验证码时发现色花堂正在进行网站数据库升级维护")
                     return False
                 res_data = resp.json()
-            except requests.exceptions.ProxyError as e:
-                logger.warning(f"获取验证码代理异常 ({e})，切换为直连模式 (trust_env=False) 重试...")
-                self.session.trust_env = False
-                time.sleep(2)
-                continue
             except Exception as e:
+                if is_proxy_like_error(e):
+                    logger.warning(f"获取验证码遭遇代理异常 ({e})，切换为直连模式重试...")
+                    self.session.trust_env = False
+                    time.sleep(2)
+                    continue
                 logger.warning(f"获取验证码网络失败 (尝试 {attempt}/{max_retries}): {e}")
                 continue
 
@@ -673,12 +754,12 @@ class SehuatangSigner:
                 msg = data.get("message", "未知错误") if data else "无响应数据"
                 logger.warning(f"签到请求返回非200: {msg}")
                 return False, msg
-        except requests.exceptions.ProxyError as e:
-            logger.warning(f"签到请求代理异常 ({e})，切换为直连模式 (trust_env=False)...")
-            self.session.trust_env = False
-            time.sleep(2)
-            return self.do_sign()
         except Exception as e:
+            if is_proxy_like_error(e) and self.session.trust_env:
+                logger.warning(f"签到请求遭遇代理异常 ({e})，切换为直连模式重试...")
+                self.session.trust_env = False
+                time.sleep(2)
+                return self.do_sign()
             logger.error(f"执行签到请求出错: {e}")
             return False, str(e)
 
@@ -728,9 +809,12 @@ def run_sign_process(notify: bool = True, profile: str = "Default", max_rounds: 
                 else:
                     err_msg = "连接色花堂服务器超时 (多次重试均未响应)，当前网络波动或网站繁忙"
                     logger.error(err_msg)
-                    # 保底巡检时不向用户手机轰炸网络超时推送，仅在非静默(手动触发)时推送
-                    if notify and not silent_if_signed:
-                        notify_user("色花堂自动签到", f"{err_msg}，Cookie仍然有效无需重新登录", "网络超时")
+                    # 失败告警每天最多推送一次，避免保底巡检反复轰炸手机
+                    if notify:
+                        notify_failure_once_per_day(
+                            f"{err_msg}，Cookie 仍然有效无需重新登录；后台会在后续保底时段自动重试",
+                            "网络超时",
+                        )
                     return False
             else:
                 if round_num < max_rounds:
@@ -751,8 +835,8 @@ def run_sign_process(notify: bool = True, profile: str = "Default", max_rounds: 
                 continue
             else:
                 logger.error("打开签到页面超时")
-                if notify and not silent_if_signed:
-                    notify_user("色花堂自动签到", "连接签到页面超时，稍后自动重试", "网络超时")
+                if notify:
+                    notify_failure_once_per_day("连接签到页面超时，后台会在后续保底时段自动重试", "网络超时")
                 return False
 
         if already_signed:
@@ -772,8 +856,8 @@ def run_sign_process(notify: bool = True, profile: str = "Default", max_rounds: 
             if round_num < max_rounds:
                 time.sleep(10)
                 continue
-            if notify and not silent_if_signed:
-                notify_user("色花堂自动签到", "验证码校验失败，稍后将自动重试", "验证码失败")
+            if notify:
+                notify_failure_once_per_day("验证码自动识别校验失败，后台会在后续保底时段自动重试", "验证码失败")
             return False
 
         # 4. 执行签到
@@ -791,8 +875,8 @@ def run_sign_process(notify: bool = True, profile: str = "Default", max_rounds: 
             if round_num < max_rounds:
                 time.sleep(10)
                 continue
-            if notify and not silent_if_signed:
-                notify_user("色花堂自动签到", err_msg, "失败")
+            if notify:
+                notify_failure_once_per_day(err_msg, "签到失败")
             return False
 
     return False
