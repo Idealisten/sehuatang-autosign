@@ -73,6 +73,49 @@ USER_STATE_FILE = Path.home() / ".sehuatang/sign_state.json"
 COOKIES_FILE = Path(__file__).resolve().parent / "cookies.json"
 USER_COOKIES_FILE = Path.home() / ".sehuatang/cookies.json"
 
+# 论坛（Discuz）按北京时间切换“每日签到”的日期，与电脑本地时区无关。
+# 用户可能在不同时区使用电脑，因此签到日期必须以论坛服务器日期为准。
+try:
+    from zoneinfo import ZoneInfo
+
+    FORUM_TZ = ZoneInfo("Asia/Shanghai")
+except Exception:  # pragma: no cover
+    FORUM_TZ = None
+
+# 从服务器响应头 Date 解析出的论坛当天日期 (YYYY-MM-DD)，优先级最高
+_SERVER_TODAY = ""
+
+
+def set_server_today_from_headers(resp):
+    """从 HTTP 响应头 Date 提取论坛服务器当天的日期（按北京时间）"""
+    global _SERVER_TODAY
+    try:
+        from email.utils import parsedate_to_datetime
+
+        raw = resp.headers.get("Date")
+        if not raw:
+            return
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            return
+        if FORUM_TZ is not None:
+            dt = dt.astimezone(FORUM_TZ)
+        _SERVER_TODAY = dt.strftime("%Y-%m-%d")
+    except Exception:
+        pass
+
+
+def forum_today_str() -> str:
+    """
+    返回论坛当前“签到日”的日期字符串 (YYYY-MM-DD)。
+    优先使用服务器 Date 头；否则按北京时间计算，避免跨时区漏签。
+    """
+    if _SERVER_TODAY:
+        return _SERVER_TODAY
+    if FORUM_TZ is not None:
+        return datetime.now(FORUM_TZ).strftime("%Y-%m-%d")
+    return datetime.now().strftime("%Y-%m-%d")
+
 
 def get_last_signed_date() -> str:
     """获取本地记录的最后一次成功签到日期 (YYYY-MM-DD)"""
@@ -88,12 +131,15 @@ def get_last_signed_date() -> str:
 
 
 def save_signed_state(username: str):
-    """保存今日签到成功状态"""
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    """保存今日签到成功状态（日期以论坛服务器日期为准，而非电脑本地日期）"""
+    today_str = forum_today_str()
+    local_now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     data = {
         "last_signed_date": today_str,
         "username": username,
-        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        "updated_at": local_now,
+        "local_updated_at": local_now,
+        "tz": str(datetime.now().astimezone().tzinfo),
     }
     for p in [STATE_FILE, USER_STATE_FILE]:
         try:
@@ -264,7 +310,7 @@ def is_proxy_like_error(exc: Exception) -> bool:
 
 def notify_failure_once_per_day(message: str, subtitle: str = "签到失败"):
     """定时任务失败时，每天最多推送一次告警，避免同样错误反复轰炸手机"""
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = forum_today_str()
     state = {}
     for p in [STATE_FILE, USER_STATE_FILE]:
         if p.exists():
@@ -495,6 +541,8 @@ class SehuatangSigner:
         for attempt in range(1, max_retries + 1):
             try:
                 resp = self.session.get(FORUM_URL, timeout=25)
+                # 以服务器 Date 头作为“论坛今天”的权威日期，兼容跨时区使用
+                set_server_today_from_headers(resp)
                 if resp.status_code != 200:
                     logger.warning(f"访问论坛主页状态码异常 (尝试 {attempt}/{max_retries}): {resp.status_code}")
                     time.sleep(3)
@@ -768,12 +816,14 @@ def run_sign_process(notify: bool = True, profile: str = "Default", max_rounds: 
     """
     运行完整的签到流程，具备本地状态记忆与多轮网络容错机制
     """
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    # 注意：这里必须用“论坛服务器日期”而非电脑本地日期。
+    # 用户出国/跨时区时，本地日期与论坛日期可能相差一天，用本地日期会误判为已签到而漏签。
+    today_str = forum_today_str()
     last_signed = get_last_signed_date()
 
     # 如果是后台定时保底巡检，且本地已记录今日成功签到，则直接静默退出，不发网络请求也不骚扰手机
     if silent_if_signed and last_signed == today_str:
-        logger.info(f"本地状态记录显示今日 ({today_str}) 已签到成功，跳过本次保底巡检")
+        logger.info(f"本地状态记录显示论坛今日 ({today_str}) 已签到成功，跳过本次保底巡检")
         return True
 
     logger.info("=" * 50)
