@@ -37,7 +37,9 @@ DEFAULT_DOMAIN = "https://www.sehuatang.net"
 FORUM_URL = f"{DEFAULT_DOMAIN}/forum.php"
 SIGN_PAGE_URL = f"{DEFAULT_DOMAIN}/plugin.php?id=dd_sign:index"
 CAPTCHA_URL = f"{DEFAULT_DOMAIN}/misc.php?mod=captcha"
-CAPTCHA_CHECK_URL = f"{DEFAULT_DOMAIN}/misc.php?mod=captcha&action=check"
+# 2026-12 论坛改版后的新版 SiteCaptcha 验证码接口（需要 scene=sign）
+CAPTCHA_GET_URL = f"{DEFAULT_DOMAIN}/misc.php?mod=captcha&scene=sign&action=get"
+CAPTCHA_CHECK_URL = f"{DEFAULT_DOMAIN}/misc.php?mod=captcha&scene=sign&action=check"
 DO_SIGN_URL = f"{DEFAULT_DOMAIN}/plugin.php?id=dd_sign&ac=sign_v2"
 
 DEFAULT_UA = (
@@ -206,8 +208,15 @@ def send_bark_notification(title: str, message: str, subtitle: str = "", bark_ke
     if subtitle:
         payload["subtitle"] = subtitle
 
+    explicit_proxy = (os.environ.get("SEHUATANG_HTTP_PROXY") or config.get("http_proxy") or "").strip()
     try:
-        resp = requests.post(target_url, json=payload, timeout=8)
+        if explicit_proxy:
+            s = requests.Session()
+            s.trust_env = False
+            s.proxies = {"http": explicit_proxy, "https": explicit_proxy}
+            resp = s.post(target_url, json=payload, timeout=8)
+        else:
+            resp = requests.post(target_url, json=payload, timeout=8)
         if resp.status_code == 200:
             res_json = resp.json()
             if res_json.get("code") == 200:
@@ -232,11 +241,11 @@ def send_bark_notification(title: str, message: str, subtitle: str = "", bark_ke
         return False
 
 
-def notify_user(title: str, message: str, subtitle: str = "", notify_macos: bool = True):
-    """统一通知分发：系统通知 + Bark 远程推送"""
+def notify_user(title: str, message: str, subtitle: str = "", notify_macos: bool = True) -> bool:
+    """统一通知分发：系统通知 + Bark 远程推送。返回 Bark 是否推送成功。"""
     if notify_macos:
         send_macos_notification(title, message, subtitle)
-    send_bark_notification(title, message, subtitle)
+    return send_bark_notification(title, message, subtitle)
 
 
 def get_chrome_user_agent() -> str:
@@ -322,15 +331,18 @@ def notify_failure_once_per_day(message: str, subtitle: str = "签到失败"):
                 state = {}
     if state.get("last_failure_notified_date") == today_str:
         return
-    notify_user("色花堂自动签到", message, subtitle)
-    state["last_failure_notified_date"] = today_str
-    for p in [STATE_FILE, USER_STATE_FILE]:
-        try:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            with open(p, "w", encoding="utf-8") as f:
-                json.dump(state, f, indent=2, ensure_ascii=False)
-        except Exception:
-            pass
+    pushed = notify_user("色花堂自动签到", message, subtitle)
+    # 只有推送成功（或未配置 Bark）才记为今日已通知；
+    # 若因网络/代理问题推送失败，后续有网络时仍能补发这条告警。
+    if pushed or not load_config().get("bark_key"):
+        state["last_failure_notified_date"] = today_str
+        for p in [STATE_FILE, USER_STATE_FILE]:
+            try:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                with open(p, "w", encoding="utf-8") as f:
+                    json.dump(state, f, indent=2, ensure_ascii=False)
+            except Exception:
+                pass
 
 
 def get_chrome_cookies(profile_name: str = "Default") -> dict:
@@ -527,9 +539,19 @@ class SehuatangSigner:
         self.session.cookies.update(cookies)
         self.username = None
         self.formhash = None
+        # 论坛可能临时关闭验证码服务，届时本标志为 True，跳过验证码直接签到
+        self.captcha_disabled = False
+        # 新版 SiteCaptcha 校验通过后得到的签到票据
+        self.captcha_ticket = ""
 
+        # 可选：通过环境变量或 config.json 指定显式代理（如本地直连中转代理）
+        explicit_proxy = (os.environ.get("SEHUATANG_HTTP_PROXY") or load_config().get("http_proxy") or "").strip()
+        if explicit_proxy:
+            self.session.trust_env = False
+            self.session.proxies = {"http": explicit_proxy, "https": explicit_proxy}
+            logger.info(f"使用指定代理: {explicit_proxy}")
         # 预检：若系统代理指向本机端口但代理软件未运行，直接切直连，避免整轮超时
-        if is_local_proxy_dead():
+        elif is_local_proxy_dead():
             logger.warning("检测到系统代理端口未监听（代理软件未启动），本次自动切换为直连模式")
             self.session.trust_env = False
 
@@ -703,13 +725,20 @@ class SehuatangSigner:
 
     def solve_captcha_and_verify(self, max_retries: int = 10) -> bool:
         """
-        获取验证码、自动识别并提交校验
-        遇到 click (点选汉字) 自动刷新切换为可计算类型
+        新版 SiteCaptcha 验证码流程（2026-12 论坛改版）：
+          1. POST misc.php?mod=captcha&scene=sign&action=get   → 获取 captcha_id + 验证码图片
+          2. POST misc.php?mod=captcha&scene=sign&action=check → 提交 captcha_id + value → 拿到 ticket
+          3. 签到请求 sign_v2 时以表单 POST 携带 captcha_ticket=ticket
+        还兼容旧版：如果服务端提示"验证码服务未启用"，则跳过验证码直接签到。
         """
+        caption_headers = {
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": SIGN_PAGE_URL,
+        }
         for attempt in range(1, max_retries + 1):
             time.sleep(2.0)  # 避免触发 429 频率限制
             try:
-                resp = self.session.get(CAPTCHA_URL, timeout=15)
+                resp = self.session.post(CAPTCHA_GET_URL, data={}, headers=caption_headers, timeout=20)
                 if "维护" in resp.text or "maintenance" in resp.text.lower():
                     logger.warning("获取验证码时发现色花堂正在进行网站数据库升级维护")
                     return False
@@ -724,12 +753,19 @@ class SehuatangSigner:
                 continue
 
             if res_data.get("code") != 200:
+                msg = str(res_data.get("message", ""))
+                # 兼容旧版/管理员临时关闭验证码的情况
+                if "验证码服务未启用" in msg or ("未启用" in msg and "验证码" in msg):
+                    logger.info(f"ℹ️ 论坛当前未启用验证码服务（{res_data}），跳过验证码步骤，直接执行签到")
+                    self.captcha_disabled = True
+                    return True
                 logger.warning(f"获取验证码服务端返回异常 (尝试 {attempt}/{max_retries}): {res_data}")
                 time.sleep(3.0)
                 continue
 
             d = res_data.get("data", {})
             c_type = d.get("type")
+            captcha_id = d.get("captcha_id")
             logger.info(f"第 {attempt} 次获取验证码，类型: 【{c_type}】")
 
             if c_type == "click":
@@ -753,25 +789,24 @@ class SehuatangSigner:
                 logger.error(f"验证码图像处理异常: {e}")
                 continue
 
-            # 提交验证结果
+            # 提交验证结果（新版需要 captcha_id + value 表单）
             try:
-                check_headers = {
-                    "Content-Type": "text/plain",
-                    "X-Requested-With": "XMLHttpRequest",
-                    "Referer": SIGN_PAGE_URL,
-                }
                 check_resp = self.session.post(
                     CAPTCHA_CHECK_URL,
-                    headers=check_headers,
-                    data=str(value),
-                    timeout=10,
+                    headers=caption_headers,
+                    data={"captcha_id": captcha_id or "", "value": str(value)},
+                    timeout=15,
                 )
                 check_res = check_resp.json()
-                if check_res.get("data") == "ok":
-                    logger.info("🎉 验证码校验通过 (data: ok)！")
+                ticket = check_res.get("ticket")
+                if check_res.get("data") == "ok" and ticket:
+                    self.captcha_ticket = ticket
+                    logger.info("🎉 验证码校验通过，已获得签到票据 (ticket)")
                     return True
-                else:
-                    logger.warning(f"验证码校验未通过: {check_res}，重新获取...")
+                if check_res.get("code") in (422, 410):
+                    logger.info(f"验证码已过期或未命中（{check_res.get('message')}），重新获取...")
+                    continue
+                logger.warning(f"验证码校验未通过: {check_res}，重新获取...")
             except Exception as e:
                 logger.error(f"提交验证码校验异常: {e}")
 
@@ -779,13 +814,22 @@ class SehuatangSigner:
         return False
 
     def do_sign(self) -> tuple[bool, str]:
-        """执行签到请求并返回结果"""
+        """执行签到请求并返回结果（新版需携带 captcha_ticket 表单）"""
         try:
             sign_headers = {
                 "X-Requested-With": "XMLHttpRequest",
                 "Referer": SIGN_PAGE_URL,
             }
-            resp = self.session.get(DO_SIGN_URL, headers=sign_headers, timeout=20)
+            if self.captcha_ticket:
+                resp = self.session.post(
+                    DO_SIGN_URL,
+                    headers=sign_headers,
+                    data={"captcha_ticket": self.captcha_ticket},
+                    timeout=20,
+                )
+            else:
+                # 兜底：未拿到 ticket 时退化走旧版 GET 流程
+                resp = self.session.get(DO_SIGN_URL, headers=sign_headers, timeout=20)
             try:
                 data = resp.json()
             except Exception:
