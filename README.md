@@ -175,3 +175,20 @@ nohup ./run.sh --daemon --hour 8 --minute 30 > /dev/null 2>&1 &
 ```bash
 tail -f sehuatang_sign.log
 ```
+
+---
+
+## 🌐 网络自适应（透明代理检测）
+
+每次签到前，程序会自动判断当前网络环境并选择最佳线路：
+
+1. **Wi-Fi 名称检测**：若当前 Wi-Fi SSID 含 `openwrt`（如 `OpenWrt_5G` / `OpenWrt_2.4G`），视为已有透明代理，签到请求直接走透明代理、不经过系统代理；
+   > 注：macOS 新版默认把 SSID 脱敏，未授权 Location Services 时读不到 Wi-Fi 名称，程序会自动改用下面两种方式。
+2. **网关检测**：读取默认网关，若其 LuCI/OpenWrt 页面可识别为 OpenWrt 路由器，同样视为存在透明代理；
+3. **真连接探测**：绕过系统代理直接请求 `https://www.sehuatang.net/forum.php`，只要能拿到 HTTP 响应即认为透明代理链路可用；
+4. 若都不满足（未检测到透明代理），则按系统代理设置正常使用（如 Shadowrocket 的 127.0.0.1:1082），若该代理端口未监听则自动降级直连。
+
+日志中会输出明确判断依据，例如：
+```text
+网络自适应：检测到透明代理（默认网关 192.168.100.1 是 OpenWrt/LuCI 路由器），本次不使用系统代理，直连通过透明代理访问
+```

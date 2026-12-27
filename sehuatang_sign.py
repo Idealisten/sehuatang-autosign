@@ -317,6 +317,94 @@ def is_proxy_like_error(exc: Exception) -> bool:
     return False
 
 
+def get_default_gateway() -> str:
+    """读取默认路由网关 IP"""
+    for cmd in (["/sbin/route", "-n", "get", "default"], ["route", "-n", "get", "default"]):
+        try:
+            out = subprocess.check_output(cmd, timeout=5, stderr=subprocess.DEVNULL).decode("utf-8", "replace")
+            m = re.search(r"gateway:\s*([0-9.]+)", out)
+            if m:
+                return m.group(1)
+        except Exception:
+            continue
+    return ""
+
+
+def get_current_wifi_ssid() -> str:
+    """
+    尝试获取当前 Wi-Fi SSID。
+    注意：macOS 新版可能因缺少定位权限而把 SSID 脱敏（<redacted>），此时函数返回空串。
+    """
+    try:
+        out = subprocess.check_output(
+            ["networksetup", "-getairportnetwork", "en0"], timeout=5, stderr=subprocess.DEVNULL
+        ).decode("utf-8", "replace").strip()
+        if ":" in out and "not associated" not in out.lower():
+            ssid = out.split(":", 1)[1].strip()
+            if ssid:
+                return ssid
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(["ipconfig", "getsummary", "en0"], timeout=5).decode("utf-8", "replace")
+        m = re.search(r"^\s*SSID\s*:\s*(.+)$", out, re.M)
+        if m:
+            ssid = m.group(1).strip()
+            if ssid and "redacted" not in ssid.lower():
+                return ssid
+    except Exception:
+        pass
+    return ""
+
+
+def is_openwrt_gateway(gateway: str) -> bool:
+    """探测默认网关是否为 OpenWrt/LuCI 路由器"""
+    if not gateway:
+        return False
+    try:
+        s = requests.Session()
+        s.trust_env = False
+        r = s.get(f"http://{gateway}/", timeout=4)
+        t = r.text.lower()
+        return ("luci" in t) or ("openwrt" in t)
+    except Exception:
+        return False
+
+
+def probe_direct_connectivity(timeout: int = 12) -> bool:
+    """
+    真连接探测：不走系统代理直接访问论坛首页。
+    只要能拿到任意 HTTP 响应（200 或 403 Cloudflare 验证页），就说明当前直连/透明代理链路可用。
+    """
+    try:
+        s = requests.Session()
+        s.trust_env = False
+        s.headers.update({"User-Agent": DEFAULT_UA})
+        r = s.get(FORUM_URL, timeout=timeout, allow_redirects=False)
+        return r.status_code < 500
+    except Exception:
+        return False
+
+
+def detect_transparent_proxy() -> tuple[bool, str]:
+    """
+    判断当前 Wi-Fi 是否存在透明代理（无需系统代理 / Shadowrocket）。
+    依次检查：
+      1. Wi-Fi SSID 名称是否含 openwrt（如 OpenWrt_5G / OpenWrt_2.4G）
+      2. 默认网关是否为 OpenWrt/LuCI 路由器
+      3. 真连接探测：绕过系统代理访问论坛，能拿到 HTTP 响应即说明透明代理可用
+    """
+    ssid = get_current_wifi_ssid()
+    if ssid and "openwrt" in ssid.lower():
+        return True, f"Wi-Fi 名称含 openwrt（{ssid}）"
+    gw = get_default_gateway()
+    if gw and is_openwrt_gateway(gw):
+        return True, f"默认网关 {gw} 是 OpenWrt/LuCI 路由器"
+    if probe_direct_connectivity():
+        return True, "直连探测成功（透明代理链路可用）"
+    return False, "未检测到透明代理"
+
+
 def notify_failure_once_per_day(message: str, subtitle: str = "签到失败"):
     """定时任务失败时，每天最多推送一次告警，避免同样错误反复轰炸手机"""
     today_str = forum_today_str()
@@ -550,10 +638,21 @@ class SehuatangSigner:
             self.session.trust_env = False
             self.session.proxies = {"http": explicit_proxy, "https": explicit_proxy}
             logger.info(f"使用指定代理: {explicit_proxy}")
-        # 预检：若系统代理指向本机端口但代理软件未运行，直接切直连，避免整轮超时
-        elif is_local_proxy_dead():
-            logger.warning("检测到系统代理端口未监听（代理软件未启动），本次自动切换为直连模式")
-            self.session.trust_env = False
+        else:
+            # 自适应网络：当前 Wi-Fi 有透明代理（如 OpenWrt 路由器）时，绕过系统代理直接走透明代理
+            try:
+                transparent, reason = detect_transparent_proxy()
+            except Exception as e:
+                transparent, reason = False, f"探测异常: {e}"
+            if transparent:
+                self.session.trust_env = False
+                logger.info(f"网络自适应：检测到透明代理（{reason}），本次不使用系统代理，直连通过透明代理访问")
+            # 预检：若系统代理指向本机端口但代理软件未运行，直接切直连，避免整轮超时
+            elif is_local_proxy_dead():
+                logger.warning("检测到系统代理端口未监听（代理软件未启动），本次自动切换为直连模式")
+                self.session.trust_env = False
+            else:
+                logger.info(f"网络自适应：{reason}，使用系统默认网络设置")
 
     def check_login(self, max_retries: int = 3) -> tuple[bool, str]:
         """
